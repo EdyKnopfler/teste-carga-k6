@@ -281,3 +281,29 @@ O ILIKE continua dominando o banco por causa da busca por `'Amigo'`: o planejado
 **Lição:** um índice é uma opção que o planejador pode recusar. Para saber se ele está sendo usado, confira o plano que roda de verdade, pelo caminho do app.
 
 
+### 4.5 Mudança no teste: buscas realistas (não é ganho da aplicação)
+
+Esta etapa **não mexeu na aplicação**, só no teste. Os números mudaram muito, mas a melhora é do teste: antes ele forçava um gargalo com um caso que não representava nenhum uso real.
+
+#### 4.5.1 O que estava errado no teste antigo
+
+* **Termos de busca artificiais**: `'Amigo'`, `'Performance'`, `'a'` e `'z'`. `'Performance'` nunca casava com nada. `'a'` casava com quase tudo. `'Amigo'` só casava com as linhas inseridas pelo próprio teste.
+* **Cadastros com cardinalidade artificial**: todos os cadastros eram "Amigo X-Y". Isso poluía a tabela com milhares de nomes de um único padrão, todos concentrados no fim dela, porque eram as linhas mais recentes.
+
+Com essa combinação, o `LIMIT 20` enganava o planejador. Pelas estatísticas, 1 em cada 4 linhas casava com `'Amigo'`, então ele apostava que acharia 20 lendo do início. Mas essas linhas estavam todas no fim, e a leitura passava pelos 10.000 nomes do seed sem achar nada.
+
+#### 4.5.2 Uma otimização que ficou de fora
+
+Uma CTE `MATERIALIZED` resolvia o caso `'Amigo'` (14 ms → 2,4 ms), porque faz o planejador ignorar o `LIMIT` e usar o índice trigrama. Mas deixava os termos espalhados pela tabela mais lentos (0,2 ms → 0,8 ms), e a troca piora com tabelas maiores. Seria uma otimização **ajustada ao formato do dado** (e, neste caso, a um dado que só existia por causa do teste), então não foi aplicada. A regra adotada: otimizar casos gerais, não distribuições específicas de dados.
+
+#### 4.5.3 O teste novo
+
+* **Buscas** parecidas com o que uma pessoa digitaria: primeiro nome, sobrenome, começo de nome (3 a 4 letras), nome completo e nomes que não existem na base, metade em minúsculas.
+* **Cadastros** no mesmo formato do seed (`Fernanda Costa 12-34`), com preferências sorteadas.
+
+Uma distribuição aleatória ainda não é o uso real. Para isso seria preciso registrar os termos buscados em produção, onde poucos termos costumam concentrar a maior parte das buscas. Mas é bem melhor do que um exemplo simplista que não reflete nada e distorce os dados.
+
+#### 4.5.4 O que mudou no diagnóstico
+
+Com buscas realistas, o banco deixou de ser o gargalo: o ILIKE ficou barato, e a CPU do banco ficou com folga. **O gargalo passou a ser a CPU do app**, que gasta ~3,3 ms por requisição desde o início, mas nunca tinha chegado ao limite porque o banco esgotava antes. A partir daqui, as otimizações se voltam para o app, começando por medir onde ele gasta CPU.
+
