@@ -25,6 +25,13 @@ services:
   db:
     image: postgres:18.1-alpine
     restart: always
+    # pg_stat_statements: tempo de execução e de planejamento por query
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track_planning=on
     environment:
       POSTGRES_PASSWORD: tanto_faz_so_pra_dev
       POSTGRES_USER: postgres
@@ -47,6 +54,10 @@ services:
       - app
     networks:
       - rede-interna
+    environment:
+      K6_WEB_DASHBOARD: "true"
+      # Gravado dentro do container; rodar-stress-test.sh copia para ./resultados
+      K6_WEB_DASHBOARD_EXPORT: /tmp/relatorio.html
     profiles: ["tools"]
 
 networks:

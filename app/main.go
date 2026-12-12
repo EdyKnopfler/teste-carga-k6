@@ -120,18 +120,41 @@ func setupGracefulShutdown(server *http.Server) {
 }
 
 func monitorarPool(sqlDB *sql.DB) {
-	go func() {
-		for {
-			stats := sqlDB.Stats()
+	const intervalo = 5 * time.Second
 
-			log.Printf("[Pool Stats] Abertas: %d | Em Uso: %d | Ociosas: %d | Esperando: %d",
-				stats.OpenConnections,
-				stats.InUse,
-				stats.Idle,
-				stats.WaitCount, // Total de requisições que tiveram que esperar por uma conexão (O MAIS IMPORTANTE!)
+	go func() {
+		anterior := sqlDB.Stats()
+
+		for {
+			time.Sleep(intervalo)
+			atual := sqlDB.Stats()
+
+			// Os contadores do sql.DBStats são acumulados desde o início;
+			// a diferença entre duas leituras mostra o que aconteceu no intervalo.
+			esperas := atual.WaitCount - anterior.WaitCount
+			tempoEspera := atual.WaitDuration - anterior.WaitDuration
+			fechadasIdle := atual.MaxIdleClosed - anterior.MaxIdleClosed
+
+			// Lei de Little: tempo total de espera / duração do intervalo
+			// = número médio de goroutines paradas na fila do pool.
+			filaMedia := tempoEspera.Seconds() / intervalo.Seconds()
+
+			var esperaMedia time.Duration
+			if esperas > 0 {
+				esperaMedia = tempoEspera / time.Duration(esperas)
+			}
+
+			log.Printf("[Pool] Abertas: %d | Em uso: %d | Ociosas: %d | Esperas: %d | Espera média: %s | Fila média: %.1f | Fechadas por idle: %d",
+				atual.OpenConnections,
+				atual.InUse,
+				atual.Idle,
+				esperas,
+				esperaMedia.Round(time.Millisecond),
+				filaMedia,
+				fechadasIdle, // > 0 sob carga = conexões descartadas e reabertas (MaxIdleConns < MaxOpenConns)
 			)
 
-			time.Sleep(5 * time.Second)
+			anterior = atual
 		}
 	}()
 }

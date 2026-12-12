@@ -17,3 +17,7 @@ SELECT
     amigos.id, 
     (ARRAY['Go', 'Java', 'Python', 'Docker', 'Kubernetes', 'Cloud', 'Rust', 'SQL'])[floor(random() * 8 + 1)]
 FROM amigos, generate_series(1, (random() * 2 + 1)::int);
+
+-- Atualiza as estatísticas do planejador após a carga em massa
+-- (sem isso, as primeiras queries do teste usam estimativas desatualizadas)
+ANALYZE amigos, preferencia;
