@@ -337,3 +337,30 @@ A primeira versão usava `JOIN` + `GROUP BY`. Ela cortou ~40% da CPU do app por 
   Os cadastros vão deixando o banco menos eficiente até a manutenção arrumar a casa: as estatísticas envelhecem, e a lista de pendências do índice trigrama cresce. Com a CPU tão apertada, essa perda vira fila. O mecanismo exato não foi confirmado, e a investigação parou aqui: num ambiente tão limitado, algum gargalo sempre vai existir.
 * **Buscas por nome completo custam várias vezes mais que as outras** (2 a 7 ms de execução, contra ~0,5 ms), com ou sem o índice trigrama, porque `ILIKE '%nome sobrenome%'` precisa conferir muitas linhas candidatas. É um custo da busca por substring, não do plano.
 
+### 4.7 Redistribuir CPU e o tamanho do cobertor
+
+Com o gargalo no banco e o app usando ~75% da cota dele na capacidade máxima, a CPU foi redistribuída: **0,4 para o app e 1,1 para o banco**, mantendo o total de 1,5 CPU. Em produção, dar um pouco mais de recurso a quem está pedindo costuma valer mais do que passar horas tentando otimizar sem saber por onde.
+
+#### 4.7.1 Até onde dá para redistribuir
+
+Com o total fixo, o teto teórico é **total de CPU ÷ custo de CPU por requisição (app + banco)**, e ele só é atingido quando cada lado recebe uma parte proporcional ao seu custo. A divisão 0,4 / 1,1 já está praticamente nesse ponto: tirar mais CPU do app só passaria o gargalo para ele. Redistribuir rende no máximo uns 10%.
+
+#### 4.7.2 Quando o problema é o tamanho do cobertor
+
+Se o cobertor é pequeno, ou cobre a cabeça ou cobre os pés: o problema é o tamanho do cobertor. Dá para julgar se é o caso quando três coisas valem ao mesmo tempo:
+
+1. **A divisão já é proporcional ao custo**, e mover recurso só troca o gargalo de lugar.
+2. **Os dois lados estão perto do limite** na capacidade máxima.
+3. **O custo por requisição já está perto do mínimo razoável.**
+
+Aqui, os itens 1 e 2 valem. O item 3 vale no estado normal (~1,1 ms de CPU no app e ~1,9 ms no banco por requisição), mas não durante as quedas temporárias da seção 4.6.4, quando o banco gasta ~5× mais. Ou seja: no estado normal, o limite é o tamanho do cobertor. As quedas são outro problema, alguém puxando o cobertor durante a noite.
+
+#### 4.7.3 Resultado
+
+Deu na mesma, dentro da variação entre rodadas: o total de requisições atendidas e a vazão máxima ficaram praticamente iguais aos de antes da mudança. Ao mesmo tempo, o app passou a ser estrangulado nos picos, principalmente quando esvazia a fila depois de uma queda. Ou seja, o gargalo mudou de lugar e a capacidade não subiu.
+
+As quedas temporárias continuaram, de novo terminando logo depois do autovacuum/autoanalyze da tabela `amigos`. Dar 10% a mais de CPU ao banco não foi suficiente para absorvê-las.
+
+É a confirmação prática da seção anterior: com 1,5 CPU no total, o cobertor é desse tamanho.
+
+Por isso, a divisão voltou para **0,5 / 1,0**: a mudança não trouxe ganho, tirou a folga do app nos picos, e manter a configuração original deixa todas as rodadas comparáveis.
