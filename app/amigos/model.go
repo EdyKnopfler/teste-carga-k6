@@ -20,7 +20,9 @@ type Amigo struct {
 
 type Preferencia struct {
 	Base
-	IDAmigo uuid.UUID `gorm:"type:uuid;"`
+	// OTIMIZADO: o Postgres não indexa colunas de chave estrangeira automaticamente;
+	// sem este índice, todo Preload("Preferencias") lê a tabela inteira
+	IDAmigo uuid.UUID `gorm:"type:uuid;index"`
 	Nome    string
 }
 

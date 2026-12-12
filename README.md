@@ -6,7 +6,7 @@
 Restritos no `docker-compose.yml`:
 
 * 0.5 CPU + 256MB RAM para aplicação web
-* 0.5 CPU + 512MB RAM para banco de dados
+* 1.0 CPU + 512MB RAM para banco de dados (era 0.5 CPU nos resultados das seções 4.1 e 4.2)
 
 ## 2. Tags
 
@@ -205,3 +205,42 @@ data_received..................: 4.3 MB 30 kB/s
 
 data_sent......................: 281 kB 2.0 kB/s
 ```
+
+### 4.3 Medir antes de otimizar: novo teste, instrumentação e índice na FK
+
+#### 4.3.1 O teste antigo tinha um teto
+
+Com `sleep(1)` entre requisições e no máximo 50 VUs, o script antigo nunca passaria de ~21,8 req/s, mesmo com latência zero. A versão 4.2 já chegava a 75% desse teto: o req/s tinha deixado de medir o sistema e passado a medir o script. Além disso, quando o app ficava lento os VUs mandavam menos requisições e a fila ficava escondida (*coordinated omission*).
+
+Mudanças no teste:
+
+* **Taxa de chegada** (`ramping-arrival-rate`): o k6 manda requisições numa taxa fixa (10 → 300 req/s), não importa quanto o app demore. A saturação aparece em `dropped_iterations`, as iterações que o k6 não conseguiu iniciar por falta de VU livre.
+* **Thresholds por rota**: as tags `rota:busca` e `rota:cadastro` separam a latência de cada endpoint.
+* **Dashboard do k6** exportado em HTML, com as curvas ao longo do tempo. O ponto em que a latência dobra é a capacidade real do sistema.
+* **`rodar-stress-test.sh`** faz a rodada completa: sobe e recompila o que mudou, repopula o banco (com `ANALYZE` no final), roda o k6 e junta relatório, uso de CPU, logs do pool e estatísticas de queries em `resultados/<data-hora>/`.
+
+#### 4.3.2 Instrumentação
+
+* **Pool de conexões**: o log `[Pool]` mostra, a cada 5 s, quantas requisições esperaram por conexão, quanto tempo esperaram e o tamanho médio da fila (calculado pela Lei de Little: tempo total de espera ÷ duração do intervalo).
+* **CPU dos containers**: `/sys/fs/cgroup/cpu.stat`, lido antes e depois do teste, mostra a CPU usada e em quantos períodos o container foi estrangulado (*throttled*) por bater no limite do `docker-compose.yml`.
+* **`pg_stat_statements`**: tempo de execução e de planejamento de cada query no Postgres.
+
+#### 4.3.3 Achados
+
+* **A latência era quase toda fila.** Sem concorrência, uma requisição levava ~15 ms. Na saturação, a mediana passava de 3 s. Os logs do pool mostraram ~270 requisições paradas esperando uma das 25 conexões.
+* **O gargalo era a CPU do banco, não a do app.** O app usou ~20% da cota e quase nunca foi estrangulado. O banco ficou no teto, estrangulado em ~70% dos períodos, consumindo ~25 ms de CPU por requisição.
+* **Faltava índice na chave estrangeira.** O Postgres não indexa colunas de FK automaticamente (o MySQL/InnoDB indexa), e o `AutoMigrate` do GORM cria a constraint mas não o índice. Cada `Preload("Preferencias")` lia a tabela `preferencia` inteira, e ela crescia a cada cadastro feito pelo teste. Por isso a vazão caía com o tempo.
+
+#### 4.3.4 Melhoria: índice em `preferencia.id_amigo`
+
+```go
+IDAmigo uuid.UUID `gorm:"type:uuid;index"`
+```
+
+O preload passou de uma leitura da tabela inteira (~10 ms) para uma busca no índice (~0,5 ms). A CPU do banco por requisição caiu pela metade e a capacidade quase dobrou: de ~40 para ~75 req/s com latência estável. O banco continua sendo o gargalo, e os próximos passos vão olhar para ele.
+
+#### 4.3.5 De brinde: build em 1,6 s
+
+O `go build -a` do `Dockerfile` forçava a recompilação de todas as dependências e anulava o cache de build. Sem ele, um rebuild depois de mudar só o código caiu de ~59 s para ~1,6 s.
+
+
