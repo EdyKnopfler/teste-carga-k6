@@ -244,3 +244,40 @@ O preload passou de uma leitura da tabela inteira (~10 ms) para uma busca no ín
 O `go build -a` do `Dockerfile` forçava a recompilação de todas as dependências e anulava o cache de build. Sem ele, um rebuild depois de mudar só o código caiu de ~59 s para ~1,6 s.
 
 
+### 4.4 Pool menor e um plano de execução por busca
+
+#### 4.4.1 Antes de comparar: quanto os resultados variam
+
+Rodando a mesma configuração três vezes, a capacidade variou entre ~60 e ~85 req/s (±15%). Num notebook, diferenças menores que isso entre duas rodadas não querem dizer nada. Por isso, todas as rodadas de comparação foram feitas com o turbo da CPU desligado, que deixa a frequência fixa. Ganhos pequenos só valem depois de repetir a rodada.
+
+#### 4.4.2 Pool menor: a hipótese não se confirmou
+
+Depois da dobra, a vazão caía para cerca de metade da capacidade, e o banco passava a gastar o dobro de CPU por requisição. A suspeita era a disputa entre 25 processos do Postgres pela mesma 1 CPU: quando a cota acaba, o Linux congela o container inteiro, inclusive processos que seguram locks internos do Postgres (*lock holder preemption*).
+
+O pool foi reduzido de 25 para 4 conexões, com `MaxIdleConns = MaxOpenConns`, para nenhuma conexão ser fechada e reaberta quando a carga oscila. A queda continuou, então a hipótese caiu. Mesmo assim, o pool menor foi mantido: não piorou nada nas medições, cada query termina mais rápido e o Postgres usa menos memória.
+
+#### 4.4.3 O plano genérico ignorava o índice trigrama
+
+O `pg_stat_statements` mostrou o ILIKE com ~96% do tempo do banco e uma pista: **cerca de 200 planejamentos para mais de 10.000 execuções**.
+
+O pgx (driver por baixo do GORM) usa *prepared statements*. O Postgres planeja as primeiras 5 execuções com o valor real do parâmetro e, depois disso, pode passar a reaproveitar um **plano genérico**, montado sem conhecer o termo buscado. Para `nome ILIKE $1 LIMIT $2`, o genérico é sempre `Seq Scan`. Em termos que casam com poucas linhas, como `'Performance'`, isso significa ler a tabela inteira (~14 ms) em vez de usar o índice trigrama (~1,4 ms).
+
+O `EXPLAIN` no psql não mostrava o problema: com o termo escrito direto na query, o plano usava o índice. Só reproduzindo o caminho do app, com `PREPARE` e `EXECUTE`, aparece o plano que ele de fato executa.
+
+Correção, na string de conexão:
+
+```go
+dsn += " plan_cache_mode=force_custom_plan"
+```
+
+Cada execução passa a ser planejada com o termo real. Planejar sempre custa ~6% do tempo de execução, e em troca:
+
+* a CPU do banco por requisição caiu ~40%;
+* a capacidade foi de ~55 para ~95 req/s, com p95 de 7 ms até a dobra;
+* depois da dobra, a vazão fica perto da capacidade em vez de cair para a metade.
+
+O ILIKE continua dominando o banco por causa da busca por `'Amigo'`: o planejador estima que vai achar 20 linhas logo no início da tabela, mas as que casam estão todas no fim. Esse caso era um artefato do próprio teste (veja 4.5).
+
+**Lição:** um índice é uma opção que o planejador pode recusar. Para saber se ele está sendo usado, confira o plano que roda de verdade, pelo caminho do app.
+
+

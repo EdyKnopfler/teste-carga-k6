@@ -34,6 +34,12 @@ func connectDB() (*gorm.DB, *sql.DB) {
 
 	dsn := "host=" + host + " user=" + user + " password=" + password + " dbname=" + dbname + " port=" + port
 
+	// OTIMIZADO: o pgx usa prepared statements, e o Postgres passa a reaproveitar
+	// um plano genérico (montado sem conhecer o termo buscado) após 5 execuções.
+	// Para o ILIKE, o genérico é sempre Seq Scan e ignora o índice trigrama.
+	// force_custom_plan: cada execução é planejada com o valor real do parâmetro.
+	dsn += " plan_cache_mode=force_custom_plan"
+
 	logLevel := logger.Silent
 	envLevel := os.Getenv("DB_LOG_LEVEL")
 
@@ -72,9 +78,13 @@ func connectDB() (*gorm.DB, *sql.DB) {
 	}
 
 	// OTIMIZADO: pool de conexões
-	// Ponto ideal para os recursos finitos do container
-	sqlDB.SetMaxOpenConns(25)
-	sqlDB.SetMaxIdleConns(10)
+	// O banco tem 1 CPU: com muitas conexões ativas, os processos do Postgres
+	// disputam a mesma cota de CPU e a vazão cai quando a fila se forma.
+	// Poucas conexões: a fila fica no Go, onde esperar é barato.
+	// MaxIdle = MaxOpen: nenhuma conexão é fechada e reaberta quando a carga oscila.
+	const maxConexoes = 4
+	sqlDB.SetMaxOpenConns(maxConexoes)
+	sqlDB.SetMaxIdleConns(maxConexoes)
 	sqlDB.SetConnMaxLifetime(time.Hour)
 	monitorarPool(sqlDB)
 
