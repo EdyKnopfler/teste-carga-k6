@@ -307,3 +307,33 @@ Uma distribuição aleatória ainda não é o uso real. Para isso seria preciso 
 
 Com buscas realistas, o banco deixou de ser o gargalo: o ILIKE ficou barato, e a CPU do banco ficou com folga. **O gargalo passou a ser a CPU do app**, que gasta ~3,3 ms por requisição desde o início, mas nunca tinha chegado ao limite porque o banco esgotava antes. A partir daqui, as otimizações se voltam para o app, começando por medir onde ele gasta CPU.
 
+### 4.6 Uma query só para a busca
+
+#### 4.6.1 Onde o app gastava CPU
+
+O pprof mostrou que boa parte da CPU do app ia para o GORM: o `Find` + `Preload` fazia duas queries por busca (amigos e depois preferências), refletia structs, montava mapas para casar uma tabela com a outra e só então convertia o resultado para o DTO.
+
+#### 4.6.2 Melhoria: SQL escrito à mão, com as preferências já em JSON
+
+A busca passou a ser uma query só, escrita à mão. As preferências vêm de um subselect correlacionado que já devolve o array em JSON (`json_agg`). O app só lê as colunas e repassa esse JSON pronto (`json.RawMessage`), sem decodificar e recodificar.
+
+Antes de medir, as respostas foram comparadas com as da versão antiga na mesma base: mesmo conteúdo e mesma ordem.
+
+A primeira versão usava `JOIN` + `GROUP BY`. Ela cortou ~40% da CPU do app por requisição, mas **aumentou a CPU do banco**: o planejamento dessa query era mais caro (lembrando que, desde a seção 4.4, toda execução é planejada) e sozinho chegava a ~40% do custo da busca. O subselect tem um plano mais simples, mais barato de planejar, e preserva a ordem física das linhas, como a versão antiga.
+
+#### 4.6.3 Resultado
+
+* A CPU do app por requisição caiu ~40%, e a do banco também caiu um pouco em relação à versão com `JOIN`.
+* O ponto em que o sistema começa a acumular fila subiu de ~155 para ~200 req/s.
+* **O gargalo voltou para o banco.** Na capacidade máxima, o app usa ~75% da cota de CPU dele, e o banco usa a cota inteira.
+
+#### 4.6.4 Questões em aberto
+
+* **A CPU do banco medida pelo cgroup é ~3× o custo das queries medido com o banco ocioso.** Parte da diferença vem de trabalho que não aparece nas queries. Por exemplo, o autovacuum e o autoanalyze rodaram cerca de 100 vezes em 5 minutos, porque os cadastros aumentam as tabelas em ~65% durante o teste.
+* **Quedas temporárias de vazão** (de ~220 para ~100 req/s) aparecem em todas as rodadas, com qualquer versão da query. Uma rodada com a CPU amostrada a cada segundo e o log de autovacuum e checkpoints mostrou que:
+  * durante a queda, o banco usa a cota inteira de CPU e entrega metade das requisições, ou seja, cada uma custa ~5× mais CPU no banco. O app, o k6 e a máquina ficam com folga;
+  * as duas quedas terminaram 1 a 2 s depois do autovacuum/autoanalyze da tabela `amigos`.
+
+  Os cadastros vão deixando o banco menos eficiente até a manutenção arrumar a casa: as estatísticas envelhecem, e a lista de pendências do índice trigrama cresce. Com a CPU tão apertada, essa perda vira fila. O mecanismo exato não foi confirmado, e a investigação parou aqui: num ambiente tão limitado, algum gargalo sempre vai existir.
+* **Buscas por nome completo custam várias vezes mais que as outras** (2 a 7 ms de execução, contra ~0,5 ms), com ou sem o índice trigrama, porque `ILIKE '%nome sobrenome%'` precisa conferir muitas linhas candidatas. É um custo da busca por substring, não do plano.
+

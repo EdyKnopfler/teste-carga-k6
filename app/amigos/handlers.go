@@ -3,6 +3,7 @@ package amigos
 // *** SÓ MANJA QUANTOS PROBLEMAS DE PERFORMANCE, POTENCIAIS OU REAIS, TEMOS NESTE ARQUIVO!
 
 import (
+	"encoding/json"
 	"errors"
 	"strconv"
 	"time"
@@ -87,32 +88,70 @@ func (cadastro *cadastroAmigos) buscar(c *gin.Context) {
 	const limite = 20
 	offset := (paginas - 1) * limite
 
-	var amigos []Amigo
-
 	// OTIMIZADO: criado índice trigrama GIN
 	searchQuery := "%" + termo + "%"
 
-	// OTIMIZADO: limite e paginação
-	result := cadastro.DB.
-		Limit(limite).
-		Preload("Preferencias").
-		Offset(offset).
-		Where("nome ILIKE ?", searchQuery).
-		Find(&amigos)
+	// OTIMIZADO: uma query só em vez de Find + Preload("Preferencias").
+	// O Preload fazia uma segunda ida ao banco por busca e preenchia as structs
+	// por reflexão (~32% da CPU do app no pprof). Aqui o banco já devolve os
+	// nomes das preferências agregados em JSON, que vai direto para a resposta.
+	rows, err := cadastro.DB.Raw(sqlBusca, searchQuery, limite, offset).Rows()
 
-	if result.Error != nil {
-		c.JSON(500, gin.H{"error": "Erro ao realizar busca: " + result.Error.Error()})
+	if err != nil {
+		c.JSON(500, gin.H{"error": "Erro ao realizar busca: " + err.Error()})
 		return
 	}
 
-	// OTIMIZADO: pré-alocação do espaço evita realocações, GC, ...
-	amigosDTO := make([]AmigoDTO, len(amigos))
+	defer rows.Close()
 
-	for i := range amigos {
-		amigosDTO[i] = mapToDTO(amigos[i])
+	// OTIMIZADO: capacidade pré-alocada para o tamanho máximo da página
+	amigosDTO := make([]amigoBuscaDTO, 0, limite)
+
+	for rows.Next() {
+		var dto amigoBuscaDTO
+		var dataNascimento time.Time
+		var preferencias []byte
+
+		if err := rows.Scan(&dto.ID, &dto.Nome, &dataNascimento, &preferencias); err != nil {
+			c.JSON(500, gin.H{"error": "Erro ao ler resultado da busca: " + err.Error()})
+			return
+		}
+
+		dto.DataNascimento = dataNascimento.Format("2006-01-02")
+		dto.Preferencias = preferencias
+		amigosDTO = append(amigosDTO, dto)
+	}
+
+	if err := rows.Err(); err != nil {
+		c.JSON(500, gin.H{"error": "Erro ao realizar busca: " + err.Error()})
+		return
 	}
 
 	c.JSON(200, amigosDTO)
+}
+
+// Amigos que casam com o termo (paginados) e os nomes das suas preferências.
+// Subselect por amigo (usa o índice em preferencia.id_amigo) em vez de JOIN + GROUP BY:
+// o plano é mais barato de montar, o que importa porque cada execução é planejada
+// (plan_cache_mode=force_custom_plan), e não há reordenação das linhas pelo GROUP BY.
+const sqlBusca = `
+SELECT a.id::text,
+       a.nome,
+       a.data_nascimento,
+       (SELECT coalesce(json_agg(p.nome), '[]'::json)
+        FROM preferencia p
+        WHERE p.id_amigo = a.id)::text
+FROM amigos a
+WHERE a.nome ILIKE ?
+LIMIT ? OFFSET ?`
+
+// Mesmo formato de AmigoDTO na resposta, mas com as preferências já em JSON
+// (vindas do banco), sem decodificar e codificar de novo
+type amigoBuscaDTO struct {
+	ID             string          `json:"id"`
+	Nome           string          `json:"nome"`
+	DataNascimento string          `json:"dataNascimento"`
+	Preferencias   json.RawMessage `json:"preferencias"`
 }
 
 func (cadastro *cadastroAmigos) buscarPorId(c *gin.Context) {
