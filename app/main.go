@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	_ "net/http/pprof" // registra /debug/pprof/* no http.DefaultServeMux
 	"os"
 	"os/signal"
 	"syscall"
@@ -21,6 +22,7 @@ import (
 func main() {
 	gormDB, sqlDB := connectDB()
 	defer sqlDB.Close()
+	iniciarPprof()
 	server := createServer(gormDB)
 	setupGracefulShutdown(server)
 }
@@ -111,6 +113,23 @@ func createServer(DB *gorm.DB) *http.Server {
 	fmt.Println("Servidor criado.")
 
 	return srv
+}
+
+// Profiling (pprof) num servidor separado, só se PPROF_ADDR estiver definido.
+// Usa o http.DefaultServeMux, onde o import de net/http/pprof registra as rotas;
+// o Gin tem o próprio roteador, então /debug/pprof não fica exposto na porta 8080.
+func iniciarPprof() {
+	addr := os.Getenv("PPROF_ADDR")
+	if addr == "" {
+		return
+	}
+
+	go func() {
+		log.Println("pprof em", addr)
+		if err := http.ListenAndServe(addr, nil); err != nil {
+			log.Println("Erro no servidor pprof:", err)
+		}
+	}()
 }
 
 func setupGracefulShutdown(server *http.Server) {

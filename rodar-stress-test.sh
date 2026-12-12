@@ -40,12 +40,20 @@ INICIO=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 echo ">> Rodando k6"
 docker rm -f "$CONTAINER" >/dev/null 2>&1
 
+# Perfil de CPU do app (pprof) por 30 s, perto da dobra da curva, ainda antes da saturação.
+# Ajuste PPROF_INICIO se a capacidade mudar muito.
+PPROF_INICIO=${PPROF_INICIO:-150}
+( sleep "$PPROF_INICIO"
+  curl -sf -o "$RODADA/app-cpu.pprof" "http://localhost:6060/debug/pprof/profile?seconds=30" \
+    || echo "Falha ao capturar o perfil do app" ) &
+PPROF_PID=$!
 # Sem --rm: o container precisa existir depois do teste para copiarmos o relatório
 # -it só com terminal interativo (permite rodar o script de forma automatizada)
 if [ -t 0 ]; then TTY_FLAGS=-it; else TTY_FLAGS=-T; fi
 docker compose run $TTY_FLAGS --build --name "$CONTAINER" k6 run /scripts/teste-performance.js
 STATUS=$?  # k6 sai com 99 quando um threshold é ultrapassado
 
+wait "$PPROF_PID" 2>/dev/null
 cpu_stat app > "$RODADA/app-cpu-depois.txt"
 cpu_stat db  > "$RODADA/db-cpu-depois.txt"
 
@@ -68,6 +76,20 @@ WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
 ORDER BY total_exec_time + total_plan_time DESC
 LIMIT 15;
 SQL
+
+# Funções que mais consumiram CPU no app: própria (flat) e acumulada com as que chamou (cum)
+if [ -s "$RODADA/app-cpu.pprof" ]; then
+  pprof_top() {  # $@ = opções do pprof
+    if command -v go >/dev/null; then
+      (cd /tmp && go tool pprof "$@" "$OLDPWD/$RODADA/app-cpu.pprof")
+    else
+      docker run --rm -v "$PWD/$RODADA":/r golang:1.25.7-alpine3.23 go tool pprof "$@" /r/app-cpu.pprof
+    fi
+  }
+  { echo "### Por CPU própria (flat)"; pprof_top -top -nodecount=30
+    echo; echo "### Por CPU acumulada (cum)"; pprof_top -top -cum -nodecount=30
+  } > "$RODADA/app-pprof.txt" 2>&1
+fi
 
 # Diferença entre os cpu.stat de antes e depois
 resumo_cpu() {  # $1 = serviço
