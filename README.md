@@ -364,3 +364,10 @@ As quedas temporárias continuaram, de novo terminando logo depois do autovacuum
 É a confirmação prática da seção anterior: com 1,5 CPU no total, o cobertor é desse tamanho.
 
 Por isso, a divisão voltou para **0,5 / 1,0**: a mudança não trouxe ganho, tirou a folga do app nos picos, e manter a configuração original deixa todas as rodadas comparáveis.
+
+### 4.8 Barrar buscas inúteis
+
+Duas proteções na entrada da busca, para que termos que não servem a ninguém não cheguem ao banco. Nenhuma das duas muda o resultado do teste de carga, que não gera termos assim, mas ambas fecham portas para abuso: uma busca barata de enviar e cara de responder é exatamente o que um ataque de negação de serviço procura.
+
+* **Pelo menos 3 caracteres** (contados em caracteres, não em bytes, depois de aparar espaços). Termos menores casam com boa parte da tabela, não ajudam quem busca e não usam o índice trigrama, que precisa de pelo menos 3 caracteres. São recusados com 400.
+* **Curingas viram texto literal.** No `ILIKE`, `%` casa com qualquer sequência e `_` com qualquer caractere. Sem escapar, `%%%` ou `___` passariam pela regra dos 3 caracteres e casariam com a tabela inteira. Agora `%`, `_` e `\` digitados pelo usuário são escapados e buscados como texto.

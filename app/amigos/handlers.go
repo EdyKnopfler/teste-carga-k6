@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -70,11 +72,19 @@ func (cadastro *cadastroAmigos) inserir(c *gin.Context) {
 	c.JSON(201, novoAmigo)
 }
 
-func (cadastro *cadastroAmigos) buscar(c *gin.Context) {
-	termo := c.Query("q")
+const tamanhoMinimoBusca = 3
 
-	if termo == "" {
-		c.JSON(400, gin.H{"error": "O parâmetro de busca 'q' é obrigatório"})
+// No LIKE/ILIKE do Postgres, % e _ são curingas e \ é o caractere de escape padrão
+var escaparCuringas = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func (cadastro *cadastroAmigos) buscar(c *gin.Context) {
+	termo := strings.TrimSpace(c.Query("q"))
+
+	// OTIMIZADO: termos com menos de 3 caracteres são recusados antes de chegar ao banco.
+	// Casam com boa parte da tabela, não servem para quem busca e não usam o índice
+	// trigrama (que precisa de pelo menos 3 caracteres): são só carga, inclusive para abuso.
+	if utf8.RuneCountInString(termo) < tamanhoMinimoBusca {
+		c.JSON(400, gin.H{"error": "O parâmetro de busca 'q' precisa ter pelo menos 3 caracteres"})
 		return
 	}
 
@@ -89,7 +99,9 @@ func (cadastro *cadastroAmigos) buscar(c *gin.Context) {
 	offset := (paginas - 1) * limite
 
 	// OTIMIZADO: criado índice trigrama GIN
-	searchQuery := "%" + termo + "%"
+	// Curingas digitados pelo usuário viram texto literal: sem isso, "%%%" ou "___"
+	// passariam pela regra dos 3 caracteres e casariam com a tabela inteira.
+	searchQuery := "%" + escaparCuringas.Replace(termo) + "%"
 
 	// OTIMIZADO: uma query só em vez de Find + Preload("Preferencias").
 	// O Preload fazia uma segunda ida ao banco por busca e preenchia as structs
